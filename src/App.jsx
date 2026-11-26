@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { doc, setDoc, onSnapshot, collection, addDoc } from "firebase/firestore";
+import { doc, setDoc, onSnapshot, collection, query, where, getDocs } from "firebase/firestore";
 import { signInWithPopup, signOut, onAuthStateChanged } from "firebase/auth";
 import { db, auth, googleProvider } from './firebase';
 
@@ -22,17 +22,18 @@ const CATEGORIES = [
 export default function App() {
   const [listId, setListId] = useState('');
   const [wishlist, setWishlist] = useState(INITIAL_WISHLIST);
-  const [mode, setMode] = useState('view'); 
+  const [mode, setMode] = useState('view');
   const [activeTab, setActiveTab] = useState('Alla');
   const [isLoading, setIsLoading] = useState(true);
+  const [authChecked, setAuthChecked] = useState(false);
   const [showAddChild, setShowAddChild] = useState(false);
   const [newChildName, setNewChildName] = useState('');
   const [toasts, setToasts] = useState([]);
   const [user, setUser] = useState(null);
-  
+
   const [reservationModal, setReservationModal] = useState({ show: false, itemId: null, name: '' });
   const [editingId, setEditingId] = useState(null);
-  
+
   const [newWish, setNewWish] = useState({
     child: '',
     name: '',
@@ -44,6 +45,7 @@ export default function App() {
   });
 
   const isAdmin = !wishlist.adminIds || (user && wishlist.adminIds.includes(user.uid));
+  const pendingInvite = Boolean(new URLSearchParams(window.location.search).get('invite')) && !user;
 
   const showToast = (message, type = 'success') => {
     const id = Date.now();
@@ -53,9 +55,27 @@ export default function App() {
     }, 4000);
   };
 
+  const copyToClipboard = async (text) => {
+    if (navigator.clipboard && window.isSecureContext) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return;
+      } catch (err) {
+        console.error("Clipboard API misslyckades, använder reservmetod:", err);
+      }
+    }
+    const tempInput = document.createElement("input");
+    tempInput.value = text;
+    document.body.appendChild(tempInput);
+    tempInput.select();
+    document.execCommand("copy");
+    document.body.removeChild(tempInput);
+  };
+
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
       setUser(currentUser);
+      setAuthChecked(true);
     });
     return () => unsubscribe();
   }, []);
@@ -79,76 +99,144 @@ export default function App() {
     }
   };
 
-  // DEN VIKTIGA FIXEN FÖR LIST-ID
+  // Avgör vilket listId som ska laddas (inkl. automatisk uppslagning av delad lista för med-föräldrar)
   useEffect(() => {
+    if (!authChecked) return;
+
+    let isCancelled = false;
     const urlParams = new URLSearchParams(window.location.search);
     const sharedId = urlParams.get('listId');
-    
-    if (sharedId) {
-      setListId(sharedId);
-      setMode('view');
-    } else {
-      if (user) {
-        setListId(`list-${user.uid}`);
-      } else {
-        let localId = localStorage.getItem('myWishlistId');
-        if (!localId) {
-          localId = 'list-' + Math.random().toString(36).substring(2, 11);
-          localStorage.setItem('myWishlistId', localId);
-        }
-        setListId(localId);
-      }
-      setMode('edit');
-    }
-  }, [user]);
 
+    const resolveListId = async () => {
+      if (sharedId) {
+        if (!isCancelled) {
+          setListId(sharedId);
+          setMode('view');
+        }
+        return;
+      }
+
+      if (user) {
+        if (db) {
+          setIsLoading(true);
+          try {
+            const q = query(
+              collection(db, 'wishlists'),
+              where('adminIds', 'array-contains', user.uid)
+            );
+            const querySnapshot = await getDocs(q);
+            if (isCancelled) return;
+
+            if (!querySnapshot.empty) {
+              const docs = querySnapshot.docs.map(d => ({ id: d.id, ...d.data() }));
+              const sharedList = docs.find(d => (d.adminIds?.length || 0) > 1);
+              const populatedList = docs.find(
+                d => (d.items?.length || 0) > 0 || (d.children?.length || 0) > 0
+              );
+              const ownList = docs.find(d => d.id === `list-${user.uid}`);
+              const chosen = sharedList || populatedList || ownList || docs[0];
+              setListId(chosen.id);
+            } else {
+              setListId(`list-${user.uid}`);
+            }
+          } catch (err) {
+            console.error("Kunde inte söka efter delade listor:", err);
+            if (!isCancelled) {
+              setListId(`list-${user.uid}`);
+            }
+          }
+        } else {
+          setListId(`list-${user.uid}`);
+        }
+
+        if (!isCancelled) {
+          setMode('edit');
+        }
+        return;
+      }
+
+      let localId = localStorage.getItem('myWishlistId');
+      if (!localId) {
+        localId = 'list-' + Math.random().toString(36).substring(2, 11);
+        localStorage.setItem('myWishlistId', localId);
+      }
+      if (!isCancelled) {
+        setListId(localId);
+        setMode('edit');
+      }
+    };
+
+    resolveListId();
+
+    return () => {
+      isCancelled = true;
+    };
+  }, [user, authChecked]);
+
+  // Realtidssynk mot Firestore + hantering av med-föräldrainbjudan
   useEffect(() => {
+    if (!authChecked) return;
+
     if (!db || !listId) {
       setIsLoading(false);
       return;
     }
 
+    setIsLoading(true);
     const docRef = doc(db, 'wishlists', listId);
-    
-    const unsubscribe = onSnapshot(docRef, (docSnap) => {
-      if (docSnap.exists()) {
-        const data = docSnap.data();
-        setWishlist(data);
-        
-        const urlParams = new URLSearchParams(window.location.search);
-        const inviteToken = urlParams.get('invite');
-        
-        if (inviteToken && user && data.inviteToken === inviteToken) {
-          const currentAdmins = data.adminIds || [];
-          if (!currentAdmins.includes(user.uid)) {
-            const updatedAdmins = [...currentAdmins, user.uid];
-            setDoc(docRef, { ...data, adminIds: updatedAdmins, inviteToken: null }, { merge: true })
-              .then(() => {
-                showToast("Inbjudan godkänd! Du är nu med-förälder för denna lista. 🎉");
-                window.history.replaceState({}, document.title, window.location.pathname + `?listId=${listId}`);
-              })
-              .catch(err => console.error("Kunde inte registrera admin:", err));
+
+    const unsubscribe = onSnapshot(
+      docRef,
+      (docSnap) => {
+        if (docSnap.exists()) {
+          const data = docSnap.data();
+          setWishlist(data);
+
+          const urlParams = new URLSearchParams(window.location.search);
+          const inviteToken = urlParams.get('invite');
+
+          if (inviteToken && user && data.inviteToken === inviteToken) {
+            const currentAdmins = data.adminIds || [];
+            if (!currentAdmins.includes(user.uid)) {
+              const updatedAdmins = [...currentAdmins, user.uid];
+              setDoc(docRef, { ...data, adminIds: updatedAdmins, inviteToken: null }, { merge: true })
+                .then(() => {
+                  setMode('edit');
+                  showToast("Inbjudan godkänd! Du är nu med-förälder för denna lista. 🎉");
+                  window.history.replaceState({}, document.title, window.location.pathname + `?listId=${listId}`);
+                })
+                .catch(err => console.error("Kunde inte registrera admin:", err));
+            } else {
+              setMode('edit');
+              window.history.replaceState({}, document.title, window.location.pathname + `?listId=${listId}`);
+            }
+          }
+        } else {
+          const initialData = {
+            ...INITIAL_WISHLIST,
+            id: listId,
+            createdAt: new Date().toISOString()
+          };
+          if (user && listId === `list-${user.uid}`) {
+            const newOwnedList = { ...initialData, adminIds: [user.uid] };
+            setDoc(docRef, newOwnedList)
+              .then(() => setWishlist(newOwnedList))
+              .catch(err => console.error("Kunde inte spara grundlista:", err));
+          } else {
+            setWishlist(initialData);
           }
         }
-      } else {
-        const initialData = {
-          ...INITIAL_WISHLIST,
-          id: listId,
-          createdAt: new Date().toISOString()
-        };
-        if (user) {
-          setDoc(docRef, { ...initialData, adminIds: [user.uid] })
-            .then(() => setWishlist(initialData))
-            .catch(err => console.error("Kunde inte spara grundlista:", err));
-        } else {
-           setWishlist(initialData);
-        }
+        setIsLoading(false);
+      },
+      (err) => {
+        console.error("Fel vid hämtning av önskelista:", err);
+        showToast("Kunde inte hämta önskelistan från molnet.", "error");
+        setIsLoading(false);
       }
-      setIsLoading(false);
-    });
+    );
 
     return () => unsubscribe();
-  }, [listId, user]);
+  }, [listId, user, authChecked]);
 
   const saveWishlist = async (updatedList) => {
     setWishlist(updatedList);
@@ -156,9 +244,9 @@ export default function App() {
       try {
         const docRef = doc(db, 'wishlists', listId);
         const currentAdmins = updatedList.adminIds || wishlist.adminIds || (user ? [user.uid] : []);
-        
-        await setDoc(docRef, { 
-          ...updatedList, 
+
+        await setDoc(docRef, {
+          ...updatedList,
           adminIds: currentAdmins
         });
       } catch (err) {
@@ -181,21 +269,14 @@ export default function App() {
     const token = 'inv-' + Math.random().toString(36).substring(2, 11);
     const updatedList = { ...wishlist, inviteToken: token };
     setWishlist(updatedList);
-    
+
     if (db && listId) {
       const docRef = doc(db, 'wishlists', listId);
       await setDoc(docRef, updatedList, { merge: true });
     }
-    
+
     const inviteUrl = `${window.location.origin}${window.location.pathname}?listId=${listId}&invite=${token}`;
-    
-    const tempInput = document.createElement("input");
-    tempInput.value = inviteUrl;
-    document.body.appendChild(tempInput);
-    tempInput.select();
-    document.execCommand("copy");
-    document.body.removeChild(tempInput);
-    
+    await copyToClipboard(inviteUrl);
     showToast("Inbjudningslänk kopierad! Skicka den till med-föräldern. 👥");
   };
 
@@ -207,30 +288,31 @@ export default function App() {
   const handleAddChild = (e) => {
     e.preventDefault();
     if (!newChildName.trim()) return;
-    
+
     const name = newChildName.trim();
-    if (wishlist.children.includes(name)) {
+    const currentChildren = wishlist.children || [];
+    if (currentChildren.includes(name)) {
       showToast(`${name} finns redan i listan!`, 'error');
       return;
     }
 
-    const updatedChildren = [...wishlist.children, name];
+    const updatedChildren = [...currentChildren, name];
     const updated = { ...wishlist, children: updatedChildren };
-    
+
     saveWishlist(updated);
     setNewChildName('');
     setShowAddChild(false);
     showToast(`${name} har lagts till i familjen!`);
-    
+
     if (newWish.child === '') {
       setNewWish(prev => ({ ...prev, child: name }));
     }
   };
 
   const handleRemoveChild = (childName) => {
-    const updatedChildren = wishlist.children.filter(c => c !== childName);
-    const updatedItems = wishlist.items.filter(item => item.child !== childName);
-    
+    const updatedChildren = (wishlist.children || []).filter(c => c !== childName);
+    const updatedItems = (wishlist.items || []).filter(item => item.child !== childName);
+
     saveWishlist({ ...wishlist, children: updatedChildren, items: updatedItems });
     if (activeTab === childName) setActiveTab('Alla');
     showToast(`${childName} raderades.`);
@@ -243,8 +325,10 @@ export default function App() {
       return;
     }
 
+    const currentItems = wishlist.items || [];
+
     if (editingId) {
-      const updatedItems = wishlist.items.map(item => 
+      const updatedItems = currentItems.map(item =>
         item.id === editingId ? { ...item, ...newWish } : item
       );
       saveWishlist({ ...wishlist, items: updatedItems });
@@ -253,7 +337,7 @@ export default function App() {
     } else {
       const item = {
         id: 'wish-' + Math.random().toString(36).substring(2, 11),
-        child: newWish.child || wishlist.children[0] || 'Okänd',
+        child: newWish.child || wishlist.children?.[0] || 'Okänd',
         name: newWish.name.trim(),
         link: newWish.link.trim(),
         price: newWish.price.trim(),
@@ -263,13 +347,13 @@ export default function App() {
         reserved: false,
         reservedBy: ""
       };
-      const updatedItems = [item, ...wishlist.items];
+      const updatedItems = [item, ...currentItems];
       saveWishlist({ ...wishlist, items: updatedItems });
       showToast(`Lade till önskningen "${item.name}"!`);
     }
 
     setNewWish({
-      child: wishlist.children[0] || '',
+      child: wishlist.children?.[0] || '',
       name: '',
       link: '',
       price: '',
@@ -296,7 +380,7 @@ export default function App() {
   const cancelEdit = () => {
     setEditingId(null);
     setNewWish({
-      child: wishlist.children[0] || '',
+      child: wishlist.children?.[0] || '',
       name: '',
       link: '',
       price: '',
@@ -307,7 +391,7 @@ export default function App() {
   };
 
   const handleRemoveWish = (id) => {
-    const updatedItems = wishlist.items.filter(item => item.id !== id);
+    const updatedItems = (wishlist.items || []).filter(item => item.id !== id);
     saveWishlist({ ...wishlist, items: updatedItems });
     showToast("Önskningen raderades.");
   };
@@ -322,7 +406,7 @@ export default function App() {
       return;
     }
 
-    const updatedItems = wishlist.items.map(item => {
+    const updatedItems = (wishlist.items || []).map(item => {
       if (item.id === reservationModal.itemId) {
         return {
           ...item,
@@ -339,7 +423,7 @@ export default function App() {
   };
 
   const handleCancelReservation = (id) => {
-    const updatedItems = wishlist.items.map(item => {
+    const updatedItems = (wishlist.items || []).map(item => {
       if (item.id === id) {
         return {
           ...item,
@@ -354,20 +438,13 @@ export default function App() {
     showToast("Reserveringen har tagits bort.");
   };
 
-  const handleCopyShareLink = () => {
+  const handleCopyShareLink = async () => {
     const shareUrl = `${window.location.origin}${window.location.pathname}?listId=${listId}`;
-    
-    const tempInput = document.createElement("input");
-    tempInput.value = shareUrl;
-    document.body.appendChild(tempInput);
-    tempInput.select();
-    document.execCommand("copy");
-    document.body.removeChild(tempInput);
-    
+    await copyToClipboard(shareUrl);
     showToast("Kopierat! Skicka länken till familj och vänner! 🎁");
   };
 
-  const filteredItems = wishlist.items.filter(item => {
+  const filteredItems = (wishlist.items || []).filter(item => {
     if (activeTab === 'Alla') return true;
     return item.child.toLowerCase() === activeTab.toLowerCase();
   });
@@ -383,7 +460,7 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-indigo-50 via-slate-50 to-pink-50 text-slate-800 font-sans pb-20">
-      
+
       {/* Toast-notiser */}
       <div className="fixed top-4 right-4 z-50 flex flex-col gap-2 max-w-sm w-full pointer-events-none">
         {toasts.map(t => (
@@ -402,7 +479,7 @@ export default function App() {
       {/* Header */}
       <header className="bg-white border-b border-slate-100 sticky top-0 z-30 shadow-sm backdrop-blur-md bg-white/90">
         <div className="max-w-5xl mx-auto px-4 py-3 flex flex-col sm:flex-row items-center justify-between gap-4">
-          
+
           <div className="flex items-center gap-3">
             <div className="w-10 h-10 rounded-full bg-indigo-600 flex items-center justify-center text-xl shadow-md shadow-indigo-100">
               🎁
@@ -415,24 +492,24 @@ export default function App() {
 
           <div className="flex flex-wrap items-center gap-3">
             <div className="flex items-center bg-slate-100 p-1 rounded-xl">
-              <button 
+              <button
                 onClick={() => setMode('edit')}
                 className={`px-4 py-2 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 ${
-                  mode === 'edit' 
-                    ? 'bg-white text-indigo-700 shadow' 
+                  mode === 'edit'
+                    ? 'bg-white text-indigo-700 shadow'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
                 <span>✏️</span> Föräldraläge
               </button>
-              <button 
+              <button
                 onClick={() => {
                   setMode('view');
                   showToast("Växlade till visningsläge för släkten!");
                 }}
                 className={`px-4 py-2 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 ${
-                  mode === 'view' 
-                    ? 'bg-white text-indigo-700 shadow' 
+                  mode === 'view'
+                    ? 'bg-white text-indigo-700 shadow'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
@@ -445,7 +522,7 @@ export default function App() {
                 <span className="text-xs font-bold text-slate-700 truncate max-w-[100px]">
                   {user.displayName?.split(' ')[0]}
                 </span>
-                <button 
+                <button
                   onClick={handleLogout}
                   className="px-3 py-1.5 bg-white hover:bg-rose-50 text-rose-600 text-xs font-bold rounded-lg shadow-sm transition-all"
                 >
@@ -453,7 +530,7 @@ export default function App() {
                 </button>
               </div>
             ) : (
-              <button 
+              <button
                 onClick={handleLogin}
                 className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-xl shadow-md transition-all flex items-center gap-2 ml-2"
               >
@@ -485,7 +562,19 @@ export default function App() {
       </header>
 
       <main className="max-w-5xl mx-auto px-4 mt-8">
-        
+
+        {pendingInvite && (
+          <div className="bg-indigo-50 border border-indigo-200 text-indigo-900 p-4 rounded-2xl mb-6 text-sm font-medium flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <span>👥 Du har blivit inbjuden som med-förälder! Logga in med Google för att godkänna inbjudan och koppla listan till ditt konto.</span>
+            <button
+              onClick={handleLogin}
+              className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-xl shadow-sm transition-all self-start sm:self-center whitespace-nowrap"
+            >
+              Logga in nu
+            </button>
+          </div>
+        )}
+
         {mode === 'edit' && !isAdmin && (
           <div className="bg-amber-50 border border-amber-200 text-amber-800 p-4 rounded-2xl mb-6 text-sm font-medium animate-pulse">
             🔒 Du är i föräldraläge men är inte inloggad som administratör för denna lista. Logga in eller använd en inbjudningslänk för att kunna göra ändringar.
@@ -512,7 +601,7 @@ export default function App() {
                 </h2>
               )}
               <p className="text-slate-500 text-sm mt-1">
-                {mode === 'edit' 
+                {mode === 'edit'
                   ? 'Välkommen! Lägg till önskningar och ändra till givarläget för att testa hur släktingarna ser sidan.'
                   : 'Välj önskningar nedan och reservera dem för att visa andra släktingar vad du köper!'}
               </p>
@@ -527,12 +616,12 @@ export default function App() {
           <div className="mt-6 pt-6 border-t border-slate-100">
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-xs font-bold text-slate-400 uppercase tracking-wider mr-2">Barn i familjen:</span>
-              
+
               {wishlist.children?.map(child => (
                 <div key={child} className="inline-flex items-center gap-1.5 bg-indigo-50/75 border border-indigo-100 px-3 py-1.5 rounded-xl text-xs font-bold text-indigo-800">
                   <span>👶 {child}</span>
                   {mode === 'edit' && isAdmin && (
-                    <button 
+                    <button
                       onClick={() => handleRemoveChild(child)}
                       title={`Radera ${child}`}
                       className="text-indigo-400 hover:text-red-600 font-bold ml-1 transition-colors text-sm"
@@ -574,16 +663,16 @@ export default function App() {
         </div>
 
         <div className={`grid gap-8 ${mode === 'edit' && isAdmin ? 'lg:grid-cols-3' : 'grid-cols-1'}`}>
-          
+
           {mode === 'edit' && isAdmin && (
             <div className="lg:col-span-1">
               <div className="bg-white rounded-3xl p-6 shadow-sm border border-slate-100 sticky top-24">
                 <h3 className="text-lg font-bold text-slate-900 flex items-center gap-2 mb-4">
                   <span>{editingId ? '✏️' : '✍️'}</span> {editingId ? 'Redigera önskning' : 'Lägg till en önskning'}
                 </h3>
-                
+
                 <form onSubmit={handleSubmitWish} className="space-y-4">
-                  
+
                   <div>
                     <label className="block text-xs font-bold text-slate-500 mb-1.5">Vem önskar sig detta?</label>
                     <select
@@ -698,7 +787,7 @@ export default function App() {
           )}
 
           <div className={mode === 'edit' && isAdmin ? 'lg:col-span-2' : 'col-span-1'}>
-            
+
             <div className="flex items-center gap-2 overflow-x-auto pb-3 mb-6 scrollbar-hide">
               <button
                 onClick={() => setActiveTab('Alla')}
@@ -710,7 +799,7 @@ export default function App() {
               >
                 🌍 Alla barn ({wishlist.items?.length || 0})
               </button>
-              
+
               {wishlist.children?.map(child => {
                 const count = wishlist.items?.filter(item => item.child.toLowerCase() === child.toLowerCase()).length || 0;
                 return (
@@ -736,7 +825,7 @@ export default function App() {
                 </div>
                 <h4 className="text-lg font-bold text-slate-900 mb-1">Här var det tomt!</h4>
                 <p className="text-slate-500 text-sm max-w-sm">
-                  {activeTab === 'Alla' 
+                  {activeTab === 'Alla'
                     ? 'Det finns inga önskningar tillagda ännu. Byt till Föräldraläget för att börja bygga listan!'
                     : `Det finns inga sparade önskningar för ${activeTab} just nu.`}
                 </p>
@@ -745,13 +834,13 @@ export default function App() {
               <div className="grid gap-4 sm:grid-cols-2">
                 {filteredItems.map((item) => {
                   const categoryIcon = CATEGORIES.find(c => c.name === item.category)?.icon || "✨";
-                  
+
                   return (
-                    <div 
-                      key={item.id} 
+                    <div
+                      key={item.id}
                       className={`bg-white rounded-2xl p-5 border shadow-sm transition-all duration-300 relative overflow-hidden flex flex-col justify-between ${
-                        item.reserved 
-                          ? 'border-emerald-100 bg-emerald-50/10' 
+                        item.reserved
+                          ? 'border-emerald-100 bg-emerald-50/10'
                           : 'border-slate-100 hover:shadow-md hover:border-slate-200'
                       }`}
                     >
@@ -774,7 +863,7 @@ export default function App() {
                             <span className="font-extrabold text-slate-900">{item.price} kr</span>
                           )}
                           <span className="flex items-center gap-1 text-[11px]">
-                            Prioritet: 
+                            Prioritet:
                             <span className={`font-semibold ${
                               item.priority === 'Hög' ? 'text-rose-600' : item.priority === 'Medel' ? 'text-amber-600' : 'text-slate-500'
                             }`}>
@@ -791,14 +880,14 @@ export default function App() {
                       </div>
 
                       <div className="mt-4 pt-4 border-t border-slate-50">
-                        
+
                         {item.reserved ? (
                           <div className="bg-emerald-50 border border-emerald-100 rounded-xl p-3 flex flex-col gap-2">
                             <div className="flex items-center gap-2 text-xs font-bold text-emerald-800">
                               <span className="text-base">✓</span>
                               <span>Inköpt/Reserverad av {item.reservedBy}</span>
                             </div>
-                            
+
                             <button
                               onClick={() => handleCancelReservation(item.id)}
                               className="text-[10px] font-bold text-slate-400 hover:text-red-600 self-start transition-colors"
@@ -874,7 +963,7 @@ export default function App() {
                 </li>
                 <li className="flex items-start gap-2">
                   <span className="text-indigo-600 font-bold">2.</span>
-                  <span><strong>Kopiera länk:</strong> Klicka på "Kopiera delningslänk" överst på sidan och klistra in i ett meddelande till släkten.</span>
+                  <span><strong>Kopiera länk:</strong> Klicka på "Dela" överst på sidan och klistra in i ett meddelande till släkten.</span>
                 </li>
                 <li className="flex items-start gap-2">
                   <span className="text-indigo-600 font-bold">3.</span>
@@ -895,7 +984,7 @@ export default function App() {
             <div className="w-12 h-12 rounded-full bg-emerald-50 flex items-center justify-center text-xl mb-4 text-emerald-600">
               🎁
             </div>
-            
+
             <h3 className="text-lg font-bold text-slate-900 mb-1">Reservera önskning</h3>
             <p className="text-xs text-slate-500 mb-4">
               Genom att skriva ditt namn här vet andra släktingar att du köper denna present, så slipper vi dubbelköp!
